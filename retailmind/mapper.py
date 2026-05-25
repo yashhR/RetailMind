@@ -244,15 +244,22 @@ def _post_resolution_fixups(schema: "CanonicalSchema", df: pd.DataFrame) -> list
     """Promote a sensible column to SALES when name-based detection failed.
 
     Priority order:
-      1. quantity → sales   (forecast units; most natural for inventory)
-      2. unit_price → sales (assume 1 unit/row)
-      3. numeric fallback   (best positive median, exotic datasets)
+      0. quantity + unit_price BOTH exist → leave alone; smart_inference
+         will derive revenue = qty × price (the correct $-denominated target).
+      1. quantity only → promote to sales (forecast units)
+      2. unit_price only → promote to sales (assume 1 unit/row)
+      3. numeric fallback (best positive median, exotic datasets)
     """
     notes: list[str] = []
     if schema.has(ColumnRole.SALES):
         return notes
 
-    # Fixup 1: QUANTITY → SALES (forecast units instead of dollars)
+    # Fixup 0: if BOTH qty and price exist, don't promote either — let
+    # smart_inference compute the synthetic revenue properly.
+    if schema.has(ColumnRole.QUANTITY) and schema.has(ColumnRole.UNIT_PRICE):
+        return notes  # smart_inference will handle this
+
+    # Fixup 1: QUANTITY only → SALES (forecast units instead of dollars)
     if schema.has(ColumnRole.QUANTITY):
         qty_col = schema.column_for(ColumnRole.QUANTITY)
         schema.mapping[qty_col] = ColumnRole.SALES

@@ -58,6 +58,19 @@ def canonicalize(
     df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
     df = df.dropna(subset=[date_col, sales_col])
 
+    # Drop returns / refunds (negative sales rows). These distort forecasts
+    # because they're not part of the "what will I sell next" signal.
+    # If >40 % of rows are negative, we treat the column as a different concept
+    # (e.g. P&L) and keep them.
+    if pd.api.types.is_numeric_dtype(df[sales_col]):
+        n_before = len(df)
+        neg_share = (df[sales_col] < 0).mean()
+        if 0 < neg_share <= 0.4:
+            df = df[df[sales_col] >= 0]
+            # The number filtered is informational; canonicalize doesn't carry a log
+            # so this just affects downstream EDA stats silently. Decision_log entries
+            # are added at the pipeline layer instead.
+
     # Floor date to chosen freq
     df["_date"] = df[date_col].dt.to_period(_period_alias(freq)).dt.start_time
 
