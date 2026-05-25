@@ -35,3 +35,4 @@ Untitled*.ipynb
 notebooks/_smoke*.ipynb
 notebooks/*_executed.ipynb
 .claude/
+tests/_stress_data/
