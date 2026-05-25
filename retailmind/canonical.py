@@ -58,6 +58,14 @@ def canonicalize(
     df[date_col] = pd.to_datetime(df[date_col], errors="coerce")
     df = df.dropna(subset=[date_col, sales_col])
 
+    if df.empty:
+        raise ValueError(
+            f"After dropping rows with missing date or sales, the dataset is "
+            f"empty. Likely causes: the date column '{date_col}' couldn't be "
+            f"parsed, or the sales column '{sales_col}' has all-missing values. "
+            f"Check the data and adjust the schema mapping if needed."
+        )
+
     # Drop returns / refunds (negative sales rows). These distort forecasts
     # because they're not part of the "what will I sell next" signal.
     # If >40 % of rows are negative, we treat the column as a different concept

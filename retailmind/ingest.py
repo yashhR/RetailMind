@@ -6,6 +6,7 @@ schema mapping happens in mapper.py.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Iterable, Optional, Union
 
@@ -64,6 +65,24 @@ def load_dataset(
     return main
 
 
+_CURRENCY_PATTERN = re.compile(r"[\$€£¥₹₽¢฿,_\s]")
+_PARENS_NEG = re.compile(r"^\((.+)\)$")
+
+
+def _strip_currency(s: pd.Series) -> pd.Series:
+    """Remove currency symbols, thousands separators, and convert
+    accounting-style negatives like '(123.45)' → '-123.45'."""
+    out = s.astype(str).str.strip()
+    # Accounting negatives: (123) → -123
+    out = out.str.replace(_PARENS_NEG, r"-\1", regex=True)
+    # Strip currency symbols + separators
+    out = out.str.replace(_CURRENCY_PATTERN, "", regex=True)
+    # Common 'NaN-like' tokens
+    out = out.replace({"": None, "-": None, "nan": None, "NaN": None,
+                        "NULL": None, "N/A": None, "na": None})
+    return out
+
+
 def _infer_types(df: pd.DataFrame) -> pd.DataFrame:
     """Best-effort date and numeric parsing for object columns."""
     out = df.copy()
@@ -79,10 +98,16 @@ def _infer_types(df: pd.DataFrame) -> pd.DataFrame:
             if parsed.notna().mean() > 0.8:
                 out[col] = parsed
                 continue
-        # Try numeric
+        # Try numeric — first directly
         numeric = pd.to_numeric(sample, errors="coerce")
         if numeric.notna().mean() > 0.95:
             out[col] = pd.to_numeric(out[col], errors="coerce")
+            continue
+        # Then with currency/comma stripping for things like "$1,234.56" or "(123.45)"
+        stripped_sample = _strip_currency(sample)
+        numeric2 = pd.to_numeric(stripped_sample, errors="coerce")
+        if numeric2.notna().mean() > 0.95:
+            out[col] = pd.to_numeric(_strip_currency(out[col]), errors="coerce")
     return out
 
 
