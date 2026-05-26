@@ -1,6 +1,7 @@
-# RetailMind
+# Predicting and optimizing retail sales performance 
 
-Data Science Practicum 2 — Sai Teja Sunku, Regis University.
+Data Science Practicum 2
+Sai Teja Sunku, Regis University.
 
 A pipeline that takes a retail sales CSV/Excel and gives you EDA, forecasts,
 anomalies, sales drivers, and reorder recommendations. The whole point is
@@ -12,7 +13,7 @@ schema mapper in the middle that figures out which raw column is what.
 ## What's in the folder
 
 ```
-retailmind/         # the actual Python package - one file per stage
+retailmind/         # the actual Python package: one file per stage
   schema.py         # canonical column names every module agrees on
   ingest.py         # reads CSV / XLSX / Parquet
   mapper.py         # auto-detects which raw column is sales / date / etc.
@@ -51,8 +52,8 @@ requirements.txt
 
 ## Datasets I used
 
-- Rossmann store sales (Kaggle) — 1.02 M rows, 1,115 stores, 2013-2015
-- Walmart retail transactions (Kaggle) — 8,399 order lines, 2012-2015
+- Rossmann store sales (Kaggle): 1.02 M rows, 1,115 stores, 2013-2015
+- Walmart retail transactions (Kaggle): 8,399 order lines, 2012-2015
 
 These are old datasets but the pipeline is supposed to work on any retail
 data, not just these two. The Streamlit app lets you upload your own.
