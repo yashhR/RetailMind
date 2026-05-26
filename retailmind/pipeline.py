@@ -229,18 +229,33 @@ class RetailPipeline:
         self.anomalies = detect_all(df)
         return self.anomalies
 
-    def drivers_(self, sample_entities=50) -> RegressionReport:
+    def drivers_(self, sample_entities=50, automl: bool = False,
+                  automl_time_budget: int = 30) -> RegressionReport:
+        """Fit driver model. If automl=True, FLAML searches across LightGBM,
+        XGBoost, RandomForest and ExtraTrees and reports the winner."""
         assert self.canonical is not None
         df = self.canonical
         if sample_entities and df["entity_id"].nunique() > sample_entities:
             top = df.groupby("entity_id")["sales"].sum().nlargest(sample_entities).index
             df = df[df["entity_id"].isin(top)].copy()
-        # Match adaptive cv_folds + lags from forecast settings
         params = adaptive_forecast_params(df)
-        self.driver_report = fit_driver_model(
-            df, cv_folds=params.get("cv_folds", 3),
-            lags=tuple(params["lags"]), rolls=tuple(params["rolls"]),
-        )
+        cv_folds = params.get("cv_folds", 3)
+        if automl:
+            from retailmind.automl import fit_flaml_driver_model
+            self.driver_report = fit_flaml_driver_model(
+                df, cv_folds=cv_folds, time_budget=automl_time_budget,
+            )
+            self.decision_log.log(
+                "FLAML AutoML for driver model",
+                f"Searched LGBM, XGBoost, RandomForest, ExtraTrees within "
+                f"{automl_time_budget}s. Winner: {self.driver_report.model_name}.",
+                severity="info",
+            )
+        else:
+            self.driver_report = fit_driver_model(
+                df, cv_folds=cv_folds,
+                lags=tuple(params["lags"]), rolls=tuple(params["rolls"]),
+            )
         return self.driver_report
 
     def recommendations_(self, params=None) -> pd.DataFrame:

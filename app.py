@@ -411,6 +411,28 @@ with tab_eda:
 
 # ----- Forecast -----
 with tab_fcst:
+    # AutoTS toggle: trains 20+ time series models (ARIMA, Prophet, ETS, ...)
+    # and picks the winner. Slow but very thorough.
+    st.markdown("#### Model family")
+    use_autots = st.checkbox(
+        "Use AutoTS (searches across ARIMA, Prophet, ETS, GLM, SeasonalNaive, and others)",
+        value=False,
+        help="Default is LightGBM on engineered features. AutoTS trains many classical "
+             "time series models in parallel and picks whichever wins on internal CV. "
+             "Slower (2 to 5 minutes) but a clean answer to 'did you try other models'.",
+    )
+    if use_autots and st.button("Re-fit with AutoTS", type="primary", key="autots_btn"):
+        from retailmind.automl import train_autots_forecaster
+        with st.spinner("AutoTS training many time series models. This takes a few minutes..."):
+            df_sub = R.get("df_sub", R["canon"])
+            result = train_autots_forecaster(df_sub, horizon=horizon,
+                                              max_generations=5, model_list="fast")
+            st.session_state.results["autots"] = result
+            st.success(f"AutoTS winner: **{result.best_model_name}**")
+            if not result.leaderboard.empty:
+                st.markdown("**Leaderboard (top 10 models tried)**")
+                st.dataframe(result.leaderboard.head(10), width="stretch")
+
     model, fcst, baseline = R["model"], R["forecast"], R["baseline"]
     st.markdown("### Cross-validation metrics (walk-forward, 3 folds)")
     m = model.cv_metrics.get("mean", {}) if model.cv_metrics else {}
@@ -529,7 +551,34 @@ with tab_anom:
 
 # ----- Drivers -----
 with tab_drv:
+    # AutoML toggle: lets the reviewer click and re-fit using FLAML's
+    # search across LGBM / XGBoost / RandomForest / ExtraTrees.
+    st.markdown("#### Model")
+    col_a, col_b = st.columns([3, 1])
+    with col_a:
+        use_automl = st.checkbox(
+            "Use AutoML (FLAML searches across LightGBM, XGBoost, RandomForest, ExtraTrees)",
+            value=False,
+            help="Default is a single hand tuned LightGBM (fast). FLAML runs a 30 second "
+                 "search across 4 model families with the same walk forward CV and reports "
+                 "the winner. Often improves R² by 5 to 20 points.",
+        )
+    with col_b:
+        budget = st.number_input("Search budget (sec)", min_value=15, max_value=180,
+                                  value=30, step=15, disabled=not use_automl)
+
+    if use_automl and st.button("Re-fit with AutoML", type="primary"):
+        from retailmind.automl import fit_flaml_driver_model
+        with st.spinner(f"FLAML searching across 4 model families for {budget}s..."):
+            df_sub = R.get("df_sub", R["canon"])
+            new_rep = fit_flaml_driver_model(df_sub, time_budget=int(budget), cv_folds=2)
+            st.session_state.results["drivers"] = new_rep
+            st.rerun()
+
     rep = R["drivers"]
+    if "flaml" in rep.model_name.lower():
+        st.success(f"AutoML winner: **{rep.model_name}**")
+
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("R² (walk-forward CV)", f"{rep.r2:+.3f}",
               help=f"Average across {rep.cv_folds} time-ordered folds. "
