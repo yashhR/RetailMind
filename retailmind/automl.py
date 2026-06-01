@@ -54,6 +54,7 @@ def fit_flaml_driver_model(
     estimator_list: Optional[list[str]] = None,
     log_target: Optional[bool] = None,
     seed: int = 42,
+    freq: str = "D",
 ) -> RegressionReport:
     """Run FLAML AutoML search and return the standard RegressionReport.
 
@@ -73,7 +74,9 @@ def fit_flaml_driver_model(
 
     estimators = estimator_list or ["lgbm", "xgboost", "rf", "extra_tree"]
 
-    matrix = build_feature_matrix(canon, target=target)
+    from retailmind.features import freq_to_lags as _freq_to_lags
+    _lags, _rolls = _freq_to_lags(freq)
+    matrix = build_feature_matrix(canon, target=target, freq=freq, lags=_lags, rolls=_rolls)
     feats = feature_columns(matrix, target=target)
     matrix = matrix.sort_values("date").reset_index(drop=True)
     if matrix.empty or not feats:
@@ -81,21 +84,33 @@ def fit_flaml_driver_model(
 
     if log_target is None:
         y = matrix[target].dropna()
-        log_target = (y > 0).all() and float(y.skew()) > 1.5
+        log_target = (y >= 0).all() and float((y > 0).mean()) >= 0.85 and float(y.skew()) > 1.5
 
-    # Walk forward folds (same as hand tuned version)
-    if cv_folds < 2 or len(matrix["date"].unique()) < 10:
-        edges = [0.8]
-        cv_folds = 1
-    else:
-        edges = list(np.linspace(0.6, 0.9, cv_folds))
-
+    # Walk-forward CV with date-based non-overlapping test windows
+    dates_sorted = np.sort(matrix["date"].unique())
     fold_reports: list[dict] = []
     best_estimator_per_fold: list[str] = []
 
-    for q in edges:
-        split = int(len(matrix) * q)
-        train, test = matrix.iloc[:split], matrix.iloc[split:]
+    if cv_folds < 2 or len(dates_sorted) < 10:
+        split_date = pd.Timestamp(dates_sorted[int(len(dates_sorted) * 0.8)])
+        fold_edges = [(split_date, None)]
+        cv_folds = 1
+    else:
+        n_test_dates = max(1, int(len(dates_sorted) * 0.20 / cv_folds))
+        fold_edges = []
+        for q in np.linspace(0.5, 0.9, cv_folds):
+            start_idx = int(len(dates_sorted) * q)
+            end_idx = min(start_idx + n_test_dates, len(dates_sorted))
+            fold_edges.append(
+                (pd.Timestamp(dates_sorted[start_idx]),
+                 pd.Timestamp(dates_sorted[end_idx - 1]))
+            )
+
+    for split_date, end_date in fold_edges:
+        train = matrix[matrix["date"] < split_date]
+        test = (matrix[matrix["date"] >= split_date]
+                if end_date is None
+                else matrix[(matrix["date"] >= split_date) & (matrix["date"] <= end_date)])
         if train.empty or test.empty:
             continue
 
@@ -122,7 +137,7 @@ def fit_flaml_driver_model(
         baseline_preds = _seasonal_naive_pred(train, test, target, season=7)
 
         fold_reports.append({
-            "split_frac": float(q),
+            "split_date": str(split_date.date()),
             "n_train": int(len(train)), "n_test": int(len(test)),
             "r2": _r2_safe(y_test, preds),
             "rmse": float(np.sqrt(np.mean((y_test - preds) ** 2))),
@@ -188,6 +203,11 @@ def fit_flaml_driver_model(
         importance_df["direction"] > 0.05, "increases sales",
         np.where(importance_df["direction"] < -0.05, "decreases sales", "neutral"))
 
+    use_baseline = mean_r2 < 0
+    why_baseline = (
+        f"Mean CV R²={mean_r2:.3f} < 0 — model worse than grand-mean predictor."
+        if use_baseline else ""
+    )
     return RegressionReport(
         model_name=f"flaml ({final.best_estimator})",
         r2=mean_r2, rmse=mean_rmse,
@@ -198,6 +218,8 @@ def fit_flaml_driver_model(
         baseline_r2=mean_baseline_r2,
         r2_lift_vs_baseline=mean_r2 - mean_baseline_r2,
         per_fold=fold_reports,
+        use_baseline=use_baseline,
+        why_baseline=why_baseline,
     )
 
 

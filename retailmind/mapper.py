@@ -45,6 +45,7 @@ ROLE_NAME_HINTS: dict[ColumnRole, tuple[str, ...]] = {
                            "ordered qty", "volume", "count"),
     ColumnRole.UNIT_PRICE: ("unit price", "unit_price", "unitprice", "list price",
                             "selling price", "sale price", "saleprice",
+                            "sales per unit", "revenue per unit", "unit revenue",
                             "price per unit", "price per", "price",
                             "rate", "msrp"),
     ColumnRole.DISCOUNT: ("discount", "markdown", "rebate", "promo discount"),
@@ -187,6 +188,22 @@ class SchemaMapper:
         # If no such column exists the pipeline will treat the data as a single global series,
         # which is correct for transactional datasets like Walmart.
 
+        # If ENTITY_ID was assigned via the generic "location" hint but the column
+        # name is prefixed by a buyer/transaction qualifier (order, buyer, delivery,
+        # shipping, customer, billing) then it is the customer's shipping address —
+        # not the business entity.  Demote it to CITY so promote_geo_to_entity can
+        # still promote it if nothing better exists, but it won't steal the slot from
+        # a proper store/outlet column.
+        _BUYER_LOC_PREFIXES = ("order ", "buyer ", "delivery ", "shipping ",
+                                "customer ", "billing ", "purchase ", "ship ")
+        for g in guesses:
+            if (g.role == ColumnRole.ENTITY_ID
+                    and "location" in g.reason
+                    and any(name_lc.startswith(pfx) for pfx in _BUYER_LOC_PREFIXES)):
+                g.role = ColumnRole.CITY
+                g.confidence = 0.70
+                g.reason = "buyer-qualified location demoted to city"
+
         # Sort by confidence desc
         guesses.sort(key=lambda g: -g.confidence)
 
@@ -209,17 +226,96 @@ class SchemaMapper:
     def _collect_warnings(self, schema: CanonicalSchema, df: pd.DataFrame) -> list[str]:
         warnings: list[str] = []
         if not schema.has(ColumnRole.ENTITY_ID):
-            warnings.append(
-                "No entity_id column detected. Pipeline will treat data as a single "
-                "global series (use entity_default='global')."
-            )
+            # Don't fire "global series" prematurely when smart_inference will
+            # auto-promote a product or geo column to entity_id.  The promotion
+            # decision is logged there with full context; emitting the warning
+            # here just confuses users who then see per-entity forecasts anyway.
+            if _find_promotable_entity(schema, df) is None:
+                warnings.append(
+                    "No entity_id column detected. Pipeline will treat data as a single "
+                    "global series (use entity_default='global')."
+                )
         # Negative-sales sanity check
         sales_col = schema.column_for(ColumnRole.SALES)
         if sales_col and pd.api.types.is_numeric_dtype(df[sales_col]):
             neg = (df[sales_col] < 0).sum()
             if neg > 0:
                 warnings.append(f"{neg} rows have negative sales — likely returns/refunds; will be retained.")
+
+        # Multi-value column warning: geo/entity columns where > 20 % of cells
+        # contain commas are almost certainly product attributes (e.g. countries
+        # where a product is sold on Open Food Facts) rather than transaction
+        # locations.  They cannot be used as entity and will be skipped.
+        geo_roles = {ColumnRole.ENTITY_ID, ColumnRole.REGION, ColumnRole.STATE,
+                     ColumnRole.CITY}
+        for col, role in schema.mapping.items():
+            if role not in geo_roles:
+                continue
+            # Accept both legacy object dtype and modern pandas StringDtype
+            if not (df[col].dtype == object or pd.api.types.is_string_dtype(df[col])):
+                continue
+            comma_pct = float(df[col].astype(str).str.contains(",", na=False).mean())
+            if comma_pct > 0.20:
+                warnings.append(
+                    f"Column '{col}' appears to contain comma-separated multi-values "
+                    f"({comma_pct*100:.0f}% of rows). This is likely a product attribute "
+                    f"(e.g. countries of sale) rather than a buyer location and will not "
+                    f"be used as an entity. Check your data source."
+                )
+
+        # Future-date warning: if > 5 % of dates are after today the data likely
+        # contains pre-orders, test records, or data-entry errors.
+        date_col = schema.column_for(ColumnRole.DATE)
+        if date_col:
+            dates = pd.to_datetime(df[date_col], errors="coerce").dropna()
+            if not dates.empty:
+                today = pd.Timestamp.now().normalize()
+                future_pct = float((dates > today).mean())
+                if future_pct > 0.05:
+                    max_date = dates.max().date()
+                    warnings.append(
+                        f"{future_pct*100:.0f}% of dates in '{date_col}' are in the "
+                        f"future (max: {max_date}). These may be pre-orders, test "
+                        f"records, or data-entry errors. Future rows will be included "
+                        f"but they cannot be used for training and inflate the forecast "
+                        f"horizon artificially."
+                    )
+
         return warnings
+
+
+# ============= Entity-promotion look-ahead =============
+#
+# Used by _collect_warnings to avoid emitting a misleading "global series"
+# warning when smart_inference will auto-promote a product or geo column.
+# The cardinality thresholds mirror those in smart_inference.py exactly.
+
+_PROMOTABLE_ENTITY_ROLES: list[tuple] = [
+    (ColumnRole.PRODUCT_CATEGORY, 2, 20),
+    (ColumnRole.PRODUCT_ID,       2, 20),
+    (ColumnRole.REGION,           2, 200),
+    (ColumnRole.STATE,            2, 200),
+    (ColumnRole.CITY,             2, 200),
+]
+
+
+def _find_promotable_entity(
+    schema: "CanonicalSchema", df: pd.DataFrame
+) -> "Optional[tuple[str, ColumnRole]]":
+    """Return (col, role) for the first column smart_inference would promote to
+    entity_id, or None if no such column exists.
+
+    Mirrors the cardinality guards in smart_inference.promote_product_to_entity
+    and promote_geo_to_entity so that the look-ahead stays in sync automatically.
+    """
+    for role, lo, hi in _PROMOTABLE_ENTITY_ROLES:
+        c = schema.column_for(role)
+        if not c:
+            continue
+        n_unique = df[c].nunique(dropna=True)
+        if lo <= n_unique <= hi:
+            return (c, role)
+    return None
 
 
 # ============= Post-resolution fixups =============

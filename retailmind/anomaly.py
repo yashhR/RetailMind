@@ -86,10 +86,11 @@ def detect_stl_residual(
 
 
 def detect_isolation_forest(
-    canon: pd.DataFrame, contamination: float = 0.01, target: str = "sales", seed: int = 42
+    canon: pd.DataFrame, contamination: float = 0.01, target: str = "sales",
+    seed: int = 42, freq: str = "D",
 ) -> pd.DataFrame:
     """Multivariate IsolationForest on engineered features (catches subtle joint anomalies)."""
-    matrix = build_feature_matrix(canon, target=target)
+    matrix = build_feature_matrix(canon, target=target, freq=freq)
     feats = feature_columns(matrix, target=target)
     if matrix.empty:
         return pd.DataFrame()
@@ -106,11 +107,26 @@ def detect_isolation_forest(
         f"isolation_forest score={s:.2f} (top-{contamination * 100:.1f}% tail)"
         for s in scores[is_out]
     ]
-    # Restore entity labels if matrix encoded them
-    if "entity_id" in canon.columns and out["entity_id"].dtype != object:
-        # map back through the matrix; safer to redo via merge on date
-        canon_dates = canon[["entity_id", "date"]].copy()
-        out = out.drop(columns=["entity_id"]).merge(canon_dates, on="date", how="left")
+    # Restore original entity_id strings when the matrix ordinal-encoded them.
+    # Previously this used a date-only merge which produced a 1115× fanout
+    # (every anomaly matched all stores sharing that date).  The correct fix
+    # is to decode the integer codes back to the original category labels using
+    # the same category order that encode_categoricals produced.
+    # Restore original entity_id strings if the matrix ordinal-encoded them.
+    # build_feature_matrix encodes object-dtype categoricals to int via cat.codes,
+    # but ArrowStringArray-backed columns (dtype="str") are NOT encoded and stay
+    # as strings already.  Only run the decode when entity_id is truly numeric.
+    if "entity_id" in canon.columns and pd.api.types.is_numeric_dtype(out["entity_id"]):
+        try:
+            int_codes = out["entity_id"].astype("int64")
+            cat_codes = canon["entity_id"].astype("category")
+            # Use explicit int keys to avoid numpy-int vs Python-int hash mismatches
+            code_map = {int(k): v for k, v in enumerate(cat_codes.cat.categories)}
+            mapped = int_codes.map(code_map)
+            if mapped.notna().any():   # only apply if mapping actually succeeded
+                out["entity_id"] = mapped
+        except (ValueError, TypeError):
+            pass  # entity_id is already a usable label — nothing to decode
     return out.reset_index(drop=True)
 
 
@@ -120,12 +136,13 @@ def detect_all(
     iqr_k: float = 3.0,
     stl_z: float = 3.5,
     if_contamination: float = 0.01,
+    freq: str = "D",
 ) -> pd.DataFrame:
     """Combine all detectors. Sort by score desc."""
     pieces = [
         detect_iqr(canon, target=target, k=iqr_k),
         detect_stl_residual(canon, target=target, z_thresh=stl_z),
-        detect_isolation_forest(canon, target=target, contamination=if_contamination),
+        detect_isolation_forest(canon, target=target, contamination=if_contamination, freq=freq),
     ]
     pieces = [p for p in pieces if not p.empty]
     if not pieces:

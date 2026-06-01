@@ -59,6 +59,44 @@ def derive_synthetic_sales(df: pd.DataFrame, schema: CanonicalSchema,
     return df, schema
 
 
+def promote_product_to_entity(df: pd.DataFrame, schema: CanonicalSchema,
+                               log: DecisionLog) -> tuple[pd.DataFrame, CanonicalSchema]:
+    """If no entity_id and product_category exists with low cardinality, use it.
+
+    This handles e-commerce / influencer datasets where the natural business
+    unit is the product line, not a geographic location.  We prefer
+    product_category over product_id because categories give denser per-entity
+    time series (fewer zeros) and more interpretable forecasts.
+
+    Cardinality guard: only promote if 2 ≤ n_unique ≤ 20.  More than 20
+    product categories would produce very sparse per-category time series that
+    are no better than the geo fallback.  This function runs BEFORE
+    promote_geo_to_entity so a clean product split wins over a noisy city split.
+    """
+    if schema.has(ColumnRole.ENTITY_ID):
+        return df, schema
+
+    for role in (ColumnRole.PRODUCT_CATEGORY, ColumnRole.PRODUCT_ID):
+        c = schema.column_for(role)
+        if not c:
+            continue
+        n_unique = df[c].nunique(dropna=True)
+        if n_unique < 2 or n_unique > 20:
+            continue
+        new_mapping = dict(schema.mapping)
+        new_mapping[c] = ColumnRole.ENTITY_ID
+        schema = CanonicalSchema(mapping=new_mapping)
+        log.log(
+            f"Promoted '{c}' ({role.value}) → entity_id",
+            f"No store/outlet column found. '{c}' has {n_unique} unique values — "
+            f"forecasting per-{role.value} gives denser, more meaningful series than "
+            f"a high-cardinality geo split.",
+            severity="fix",
+        )
+        return df, schema
+    return df, schema
+
+
 def promote_geo_to_entity(df: pd.DataFrame, schema: CanonicalSchema,
                             log: DecisionLog) -> tuple[pd.DataFrame, CanonicalSchema]:
     """If no entity_id and we have a geo column, promote it (Region > State > Country > City).
@@ -109,39 +147,48 @@ def choose_aggregation_freq(df: pd.DataFrame, schema: CanonicalSchema,
     return freq
 
 
-def adaptive_forecast_params(canon: pd.DataFrame) -> dict:
-    """Decide LightGBM hyperparameters & feature config based on data size.
+def adaptive_forecast_params(canon: pd.DataFrame, freq: str = "D") -> dict:
+    """Decide LightGBM hyperparameters & feature config based on data size and frequency.
 
     Tiny data → fewer lags, fewer leaves, fewer rounds → won't overfit.
     Big data → richer model.
+    Lag values are now chosen based on ``freq`` so that daily lags are not
+    blindly applied to weekly or monthly data (where lag-28 means 28 months).
     """
+    from retailmind.features import freq_to_lags
+
     n_rows = len(canon)
     n_entities = canon["entity_id"].nunique()
     rows_per_entity = n_rows / max(n_entities, 1)
 
-    params = {"lags": (1, 7, 14, 28), "rolls": (7, 14, 28),
+    # Start from frequency-appropriate lags instead of hardcoded daily defaults
+    default_lags, default_rolls = freq_to_lags(freq)
+
+    params = {"lags": default_lags, "rolls": default_rolls,
               "n_estimators": 400, "learning_rate": 0.05,
               "num_leaves": 63, "min_data_in_leaf": 20,
               "cv_folds": 3}
 
     decisions = []
     if rows_per_entity < 60:
-        params["lags"] = (1, 7)
-        params["rolls"] = (7,)
+        # Shrink from the freq-appropriate base; take only the two shortest lags
+        params["lags"] = default_lags[:2]
+        params["rolls"] = (default_rolls[0],)
         params["n_estimators"] = 100
         params["num_leaves"] = 15
         params["min_data_in_leaf"] = 5
         params["cv_folds"] = 2
         decisions.append(("Reduced LightGBM complexity for small data",
-                          f"Only ~{rows_per_entity:.0f} rows/entity — using lag=(1,7), "
-                          f"100 trees, 15 leaves to avoid overfitting"))
+                          f"Only ~{rows_per_entity:.0f} rows/entity — using "
+                          f"lag={params['lags']}, 100 trees, 15 leaves to avoid overfitting"))
     elif rows_per_entity < 200:
-        params["lags"] = (1, 7, 14)
+        params["lags"] = default_lags[:3]   # drop the longest lag
         params["n_estimators"] = 200
         params["num_leaves"] = 31
         params["cv_folds"] = 2
         decisions.append(("Reduced lag horizon for moderate data",
-                          f"~{rows_per_entity:.0f} rows/entity — dropped lag_28"))
+                          f"~{rows_per_entity:.0f} rows/entity — dropped longest lag "
+                          f"(kept {params['lags']})"))
     params["_decisions"] = decisions
     return params
 
@@ -151,6 +198,7 @@ def apply_smart_inference(df: pd.DataFrame, schema: CanonicalSchema,
                             log: DecisionLog) -> tuple[pd.DataFrame, CanonicalSchema, str]:
     """Run all smart-inference layers in order. Returns (df, schema, freq)."""
     df, schema = derive_synthetic_sales(df, schema, log)
-    df, schema = promote_geo_to_entity(df, schema, log)
+    df, schema = promote_product_to_entity(df, schema, log)   # runs first (denser series)
+    df, schema = promote_geo_to_entity(df, schema, log)       # fallback if no product split
     freq = choose_aggregation_freq(df, schema, profile, requested_freq, log)
     return df, schema, freq

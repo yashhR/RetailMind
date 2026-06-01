@@ -142,8 +142,9 @@ class RetailPipeline:
         else:
             df_train = df
 
-        # Adaptive params
-        params = adaptive_forecast_params(df_train)
+        # Adaptive params (freq-aware lags)
+        _freq = self.chosen_freq or "D"
+        params = adaptive_forecast_params(df_train, freq=_freq)
         for d, r in params.pop("_decisions", []):
             self.decision_log.log(d, r, severity="fix")
         if cv_folds is None:
@@ -159,6 +160,7 @@ class RetailPipeline:
             min_data_in_leaf=params["min_data_in_leaf"],
             lags=tuple(params["lags"]),
             rolls=tuple(params["rolls"]),
+            freq=_freq,
         )
 
         # Limit recursive-forecast scope
@@ -198,7 +200,7 @@ class RetailPipeline:
             from retailmind.features import build_feature_matrix, feature_columns
             try:
                 # build features for the whole entity timeline, then take the last 14 rows
-                full_mat = build_feature_matrix(g, drop_initial_nans=False)
+                full_mat = build_feature_matrix(g, drop_initial_nans=False, freq=self.chosen_freq or "D")
                 pred_rows = full_mat.iloc[-14:][self.forecast_model.feature_cols].fillna(0)
                 preds = self.forecast_model.booster.predict(pred_rows)
                 if self.forecast_model.log_target:
@@ -226,7 +228,7 @@ class RetailPipeline:
         if sample_entities and df["entity_id"].nunique() > sample_entities:
             top = df.groupby("entity_id")["sales"].sum().nlargest(sample_entities).index
             df = df[df["entity_id"].isin(top)].copy()
-        self.anomalies = detect_all(df)
+        self.anomalies = detect_all(df, freq=self.chosen_freq or "D")
         return self.anomalies
 
     def drivers_(self, sample_entities=50, automl: bool = False,
@@ -238,12 +240,13 @@ class RetailPipeline:
         if sample_entities and df["entity_id"].nunique() > sample_entities:
             top = df.groupby("entity_id")["sales"].sum().nlargest(sample_entities).index
             df = df[df["entity_id"].isin(top)].copy()
-        params = adaptive_forecast_params(df)
+        _freq = self.chosen_freq or "D"
+        params = adaptive_forecast_params(df, freq=_freq)
         cv_folds = params.get("cv_folds", 3)
         if automl:
             from retailmind.automl import fit_flaml_driver_model
             self.driver_report = fit_flaml_driver_model(
-                df, cv_folds=cv_folds, time_budget=automl_time_budget,
+                df, cv_folds=cv_folds, time_budget=automl_time_budget, freq=_freq,
             )
             self.decision_log.log(
                 "FLAML AutoML for driver model",
@@ -255,6 +258,7 @@ class RetailPipeline:
             self.driver_report = fit_driver_model(
                 df, cv_folds=cv_folds,
                 lags=tuple(params["lags"]), rolls=tuple(params["rolls"]),
+                freq=_freq,
             )
         return self.driver_report
 

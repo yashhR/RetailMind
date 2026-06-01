@@ -20,24 +20,71 @@ DEFAULT_LAGS = (1, 7, 14, 28)
 DEFAULT_ROLLS = (7, 14, 28)
 
 
-def add_calendar_features(df: pd.DataFrame, date_col: str = "date") -> pd.DataFrame:
+def freq_to_lags(freq: str) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Return (lags, rolls) appropriate for the given aggregation frequency.
+
+    Using daily lags (1, 7, 14, 28) on monthly data wastes 58% of the
+    available history and adds near-zero signal at the wrong granularity.
+    This helper maps each canonical frequency to a proportionally equivalent
+    lag/roll set.
+
+    D  → (1, 7, 14, 28)  rolls (7, 14, 28)   — daily default
+    W  → (1, 2,  4,  8)  rolls (2,  4,  8)   — weekly (~daily scaled by 7)
+    MS → (1, 2,  3, 12)  rolls (2,  3,  6)   — monthly, includes year-ago lag
+    M  → same as MS
+    """
+    f = (freq or "D").upper()
+    if f in ("MS", "M"):
+        return (1, 2, 3, 12), (2, 3, 6)
+    if f == "W":
+        return (1, 2, 4, 8), (2, 4, 8)
+    return (1, 7, 14, 28), (7, 14, 28)
+
+
+def add_calendar_features(
+    df: pd.DataFrame, date_col: str = "date", freq: str = "D"
+) -> pd.DataFrame:
+    """Add calendar features appropriate for the given aggregation frequency.
+
+    For monthly data (MS/M) the canonical date is always the 1st of the
+    month, so day-of-week and week-of-year features are near-constant and
+    become pure noise that dominates feature importance. They are suppressed
+    based on ``freq``:
+
+    freq="D"        → all features (default, backward-compatible)
+    freq="W"        → drop is_weekend, dayofweek, dow_sin/cos, day
+    freq="MS"/"M"   → additionally drop weekofyear
+    """
     out = df.copy()
     d = out[date_col]
+    f = (freq or "D").upper()
+    monthly = f in ("MS", "M")
+    weekly = f == "W"
+
     out["year"] = d.dt.year
     out["month"] = d.dt.month
-    out["day"] = d.dt.day
-    out["dayofweek"] = d.dt.dayofweek
-    out["dayofyear"] = d.dt.dayofyear
-    out["weekofyear"] = d.dt.isocalendar().week.astype(int)
     out["quarter"] = d.dt.quarter
-    out["is_weekend"] = (d.dt.dayofweek >= 5).astype(int)
+    out["dayofyear"] = d.dt.dayofyear
     out["is_month_start"] = d.dt.is_month_start.astype(int)
     out["is_month_end"] = d.dt.is_month_end.astype(int)
-    # cyclical encodings stabilize tree boundaries
+    # cyclical month encoding is valid at all frequencies
     out["month_sin"] = np.sin(2 * np.pi * out["month"] / 12)
     out["month_cos"] = np.cos(2 * np.pi * out["month"] / 12)
-    out["dow_sin"] = np.sin(2 * np.pi * out["dayofweek"] / 7)
-    out["dow_cos"] = np.cos(2 * np.pi * out["dayofweek"] / 7)
+
+    # Sub-monthly features: meaningless when all dates in a period share the
+    # same week number (monthly canonical date is always the 1st).
+    if not monthly:
+        out["weekofyear"] = d.dt.isocalendar().week.astype(int)
+
+    # Daily-only features: day-of-week is constant within a weekly/monthly
+    # period so including it only adds noise for those aggregations.
+    if not monthly and not weekly:
+        out["day"] = d.dt.day
+        out["dayofweek"] = d.dt.dayofweek
+        out["is_weekend"] = (d.dt.dayofweek >= 5).astype(int)
+        out["dow_sin"] = np.sin(2 * np.pi * out["dayofweek"] / 7)
+        out["dow_cos"] = np.cos(2 * np.pi * out["dayofweek"] / 7)
+
     return out
 
 
@@ -97,15 +144,21 @@ def build_feature_matrix(
     lags: Iterable[int] = DEFAULT_LAGS,
     rolls: Iterable[int] = DEFAULT_ROLLS,
     drop_initial_nans: bool = True,
+    freq: str = "D",
 ) -> pd.DataFrame:
     """End-to-end feature build for forecasting / regression."""
-    out = add_calendar_features(canon)
+    out = add_calendar_features(canon, freq=freq)
     out = add_lag_features(out, target=target, lags=lags)
     out = add_rolling_features(out, target=target, windows=rolls)
     # Preserve signal from leaky contemporaneous columns by adding their lags.
+    # Use the same freq-aware lags as the main target so aux lag semantics
+    # stay consistent: (1, 7) on weekly data means 1-week and 7-week lags,
+    # not the intended 1-day and 7-day lags.  Taking the two shortest lags
+    # from the main lag set keeps the feature count manageable.
     aux_to_lag = [c for c in LEAKY_CONTEMPORANEOUS if c in out.columns and c != target]
     if aux_to_lag:
-        out = add_aux_lag_features(out, aux_to_lag, lags=(1, 7))
+        _aux_lags = tuple(sorted(lags))[:2]  # two shortest lags, freq-appropriate
+        out = add_aux_lag_features(out, aux_to_lag, lags=_aux_lags)
 
     # encode any object columns (entity_id, category names, etc.) as ordinals
     obj_cols = [c for c in out.columns if out[c].dtype == object and c != "date"]
@@ -156,12 +209,35 @@ def add_aux_lag_features(
     return out
 
 
+# Column-name patterns that indicate transaction / row identifiers.  After
+# daily aggregation these become mean(order_id_for_the_day) — a noisy proxy
+# for time that duplicates the calendar features already in the matrix.
+# Lagged versions (e.g. "order_id_lag_1") are equally useless and are also
+# excluded via the prefix check below.
+_TXN_ID_PATTERNS = (
+    "order id", "order_id", "orderid",
+    "sale id",  "sale_id",  "saleid",
+    "invoice id", "invoice_id", "invoiceid",
+    "transaction id", "transaction_id", "transactionid",
+    "receipt id", "receipt_id", "receiptid",
+    "ticket id", "ticket_id", "ticketid",
+)
+
+
 def feature_columns(matrix: pd.DataFrame, target: str = "sales") -> list[str]:
     """Return the list of usable feature columns.
 
-    Excludes: date, the target itself, leaky contemporaneous columns, and any
-    non-numeric / datetime columns. Lagged versions of excluded columns
-    (e.g. ``customers_lag_7``) are NOT excluded — they're legitimate.
+    Excludes:
+      - date, the target itself
+      - leaky contemporaneous columns (quantity, unit_price, …)
+      - non-numeric / datetime columns
+      - transaction-ID columns (order_id, sale_id, invoice_id, …): after
+        daily aggregation these are mean(row_id) — a noisy time-proxy that
+        duplicates calendar features and causes overfitting.  Their lagged
+        variants are equally uninformative and are also excluded.
+
+    Lagged versions of legitimately excluded columns such as customers_lag_7
+    are NOT excluded — they are legitimate predictors.
     """
     excluded = {"date", target}
     if target == "sales":
@@ -173,6 +249,10 @@ def feature_columns(matrix: pd.DataFrame, target: str = "sales") -> list[str]:
         if pd.api.types.is_datetime64_any_dtype(matrix[c]):
             continue
         if not pd.api.types.is_numeric_dtype(matrix[c]):
+            continue
+        # Drop transaction-ID columns and their lags
+        c_lower = c.lower()
+        if any(pat in c_lower for pat in _TXN_ID_PATTERNS):
             continue
         cols.append(c)
     return cols

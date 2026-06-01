@@ -99,6 +99,7 @@ class ForecastModel:
     target: str = "sales"
     cv_metrics: dict = field(default_factory=dict)
     log_target: bool = False
+    freq: str = "D"            # aggregation frequency; passed to predict_future for calendar features
     use_baseline: bool = False
     why_baseline: str = ""
 
@@ -115,6 +116,7 @@ def train_lgbm(
     log_target: Optional[bool] = None,
     lags: tuple = (1, 7, 14, 28),
     rolls: tuple = (7, 14, 28),
+    freq: str = "D",
 ) -> ForecastModel:
     """Train a global LightGBM forecaster with walk-forward CV.
 
@@ -133,10 +135,10 @@ def train_lgbm(
         lags = tuple(int(l) for l in lags if l < rows_per_ent - 5) or (1,)
         rolls = tuple(int(r) for r in rolls if r < rows_per_ent - 5) or (max(int(min(rows_per_ent // 2, 7)), 2),)
 
-    matrix = build_feature_matrix(canon, target=target, lags=lags, rolls=rolls)
+    matrix = build_feature_matrix(canon, target=target, lags=lags, rolls=rolls, freq=freq)
     if matrix.empty:
         # Fallback: use just lag_1 if possible
-        matrix = build_feature_matrix(canon, target=target, lags=(1,), rolls=(2,))
+        matrix = build_feature_matrix(canon, target=target, lags=(1,), rolls=(2,), freq=freq)
     feats = feature_columns(matrix, target=target)
     matrix = matrix.sort_values("date").reset_index(drop=True)
     if matrix.empty or not feats:
@@ -148,7 +150,7 @@ def train_lgbm(
     # Auto-decide log-transform
     if log_target is None:
         y = matrix[target].dropna()
-        log_target = (y > 0).all() and float(y.skew()) > 1.5
+        log_target = (y >= 0).all() and float((y > 0).mean()) >= 0.85 and float(y.skew()) > 1.5
 
     # Walk-forward CV by date quantiles + baseline on the same folds
     dates_sorted = np.sort(matrix["date"].unique())
@@ -157,9 +159,15 @@ def train_lgbm(
         edges = np.linspace(0.5, 0.95, cv_folds)
         for q in edges:
             split_date = pd.Timestamp(dates_sorted[int(len(dates_sorted) * q)])
+            # Freq-appropriate validation window (~4 periods in each frequency)
+            _valid_offsets = {
+                "MS": pd.DateOffset(months=4), "M": pd.DateOffset(months=4),
+                "W": pd.Timedelta(weeks=8), "D": pd.Timedelta(days=28),
+            }
+            _valid_window = _valid_offsets.get((freq or "D").upper(), pd.Timedelta(days=28))
             train = matrix[matrix["date"] < split_date]
             valid = matrix[(matrix["date"] >= split_date)
-                           & (matrix["date"] < split_date + pd.Timedelta(days=28))]
+                           & (matrix["date"] < split_date + _valid_window)]
             if train.empty or valid.empty:
                 continue
             y_train = np.log1p(train[target]) if log_target else train[target]
@@ -174,10 +182,19 @@ def train_lgbm(
                 preds = np.expm1(preds)
             preds = np.clip(preds, 0, None)
 
-            # Baseline: seasonal-naïve (y[t-7]) over the same valid window
+            # Baseline: per-entity seasonal-naïve over the same valid window.
+            # A global shift(7) is wrong for multi-entity matrices because rows
+            # from different entities are interleaved by date.
+            fallback_bl = float(train[target].mean())
             combined_t = pd.concat([train, valid], ignore_index=True)
-            bl_preds = combined_t[target].shift(7).values[len(train):]
-            bl_preds = np.where(np.isnan(bl_preds), float(train[target].mean()), bl_preds)
+            if "entity_id" in combined_t.columns:
+                _sn = combined_t.groupby("entity_id", sort=False)[target].shift(7)
+                combined_t = combined_t.copy()
+                combined_t["_sn"] = _sn.values
+                bl_preds = combined_t["_sn"].values[len(train):]
+            else:
+                bl_preds = combined_t[target].shift(7).values[len(train):]
+            bl_preds = np.where(np.isnan(bl_preds), fallback_bl, bl_preds)
 
             m = all_metrics(valid[target].values, preds)
             bm = all_metrics(valid[target].values, bl_preds)
@@ -221,7 +238,7 @@ def train_lgbm(
 
     return ForecastModel(
         booster=final, feature_cols=feats, target=target, cv_metrics=cv_summary,
-        log_target=bool(log_target),
+        log_target=bool(log_target), freq=freq,
         use_baseline=use_baseline, why_baseline=why_baseline,
     )
 
@@ -281,7 +298,7 @@ def predict_future(
     history["_is_future"] = False
     combined = pd.concat([history, future_df], ignore_index=True)
     combined = combined.sort_values(["entity_id", "date"]).reset_index(drop=True)
-    combined = add_calendar_features(combined)
+    combined = add_calendar_features(combined, freq=getattr(model, "freq", "D"))
 
     # Ordinal-encode any object columns (entity_id, categorical aux) using the full set
     obj_cols = [c for c in combined.columns if combined[c].dtype == object and c != "date"]

@@ -310,11 +310,27 @@ else:
     with st.expander("Show / edit mapping", expanded=False):
         edited_schema = render_schema_editor(raw, auto_result.schema)
 
-# Show any non-blocking warnings
+# Show any non-blocking warnings — use yellow for data-quality issues, blue for info
+_QUALITY_KEYWORDS = (
+    # data-layout / encoding problems
+    "comma-separated", "multi-value", "cannot be used", "encoding",
+    # temporal oddities
+    "future", "pre-order", "test record",
+    # financial data-quality
+    "returns/refunds",
+    # structural assumptions that the user must verify
+    "each row is one unit",      # unit_price promoted to sales (qty unknown)
+    "units rather than dollars", # quantity promoted to sales (no price column)
+    "auto-selected",             # numeric best-guess fallback for sales column
+    "last-resort",               # absolute fallback — almost certainly wrong
+)
 non_error_warnings = [w for w in auto_result.warnings
                        if not w.startswith("Required role missing")]
 for w in non_error_warnings:
-    st.info(w)
+    if any(kw in w.lower() for kw in _QUALITY_KEYWORDS):
+        st.warning(w)
+    else:
+        st.info(w)
 
 errors_now = edited_schema.validate()
 if errors_now:
@@ -591,8 +607,20 @@ with tab_drv:
                   help="LightGBM R² minus baseline R². Positive = model adds signal.")
     c4.metric("Holdout rows", f"{rep.holdout_size:,}")
 
-    # Interpretation banner — addresses "R² seems low"
-    if rep.r2_lift_vs_baseline is not None and rep.r2_lift_vs_baseline > 0:
+    if rep.log_target_used:
+        st.caption("ℹ️ Auto-applied log-transform (target was right-skewed). "
+                    "Metrics are still reported on the original sales scale.")
+
+    # Model-quality alert takes priority — show it at the top, suppress the
+    # success banner (lift can still be positive when both model and baseline
+    # are negative, which would produce a misleading ✅ alongside the ⚠️).
+    _use_baseline = getattr(rep, "use_baseline", False)
+    if _use_baseline and rep.why_baseline:
+        st.error(
+            f"⚠️ **Model quality alert:** {rep.why_baseline}"
+        )
+    elif rep.r2_lift_vs_baseline is not None and rep.r2_lift_vs_baseline > 0:
+        # Only show the success banner when the model is genuinely good
         st.success(
             f"✅ The model **beats the seasonal-naïve baseline by R² lift "
             f"{rep.r2_lift_vs_baseline:+.3f}**. Absolute R² depends on how "
@@ -600,10 +628,7 @@ with tab_drv:
             f"is genuinely hard); what matters is the **improvement over a naïve "
             f"baseline** — and the model is delivering that."
         )
-    if rep.log_target_used:
-        st.caption("ℹ️ Auto-applied log-transform (target was right-skewed). "
-                    "Metrics are still reported on the original sales scale.")
-    if rep.r2 < 0.3:
+    elif rep.r2 < 0.3:
         st.info(
             "💡 **Low R² is common for daily transactional data.** Try the "
             "sidebar's frequency selector → switch to **W** (weekly) or **MS** "

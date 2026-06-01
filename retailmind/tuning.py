@@ -93,6 +93,7 @@ def tune_lgbm(
     valid_window_days: int = 28,
     seed: int = 42,
     verbose: bool = True,
+    freq: str = "D",
 ) -> TuningResult:
     """Grid-search LightGBM hyperparameters with walk-forward CV.
 
@@ -108,7 +109,7 @@ def tune_lgbm(
         raise RuntimeError("lightgbm not installed")
     grid = grid or DEFAULT_GRID
 
-    matrix = build_feature_matrix(canon, target=target)
+    matrix = build_feature_matrix(canon, target=target, freq=freq)
     feats = feature_columns(matrix, target=target)
     matrix = matrix.sort_values("date").reset_index(drop=True)
     dates = matrix["date"].values
